@@ -1,4 +1,5 @@
-import { Router } from "express";
+import express, { Router } from "express";
+import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool, tx } from "../db";
@@ -83,9 +84,44 @@ adminRouter.get("/audit", wrap(async (_req, res) => {
   res.json({ entries: rows });
 }));
 
+const MAX_VIDEO = 50 * 1024 * 1024;
+const MAX_TOTAL = 800 * 1024 * 1024;
+
 adminRouter.get("/videos", wrap(async (_req, res) => {
-  const { rows } = await pool.query("SELECT id, title, storage_key, active FROM videos ORDER BY created_at, title");
-  res.json({ videos: rows });
+  const { rows } = await pool.query(
+    `SELECT v.id, v.title, v.active, v.size_bytes, (v.data IS NOT NULL) AS uploaded, (SELECT count(*)::int FROM draw_spins s WHERE s.video_id = v.id) AS used
+     FROM videos v ORDER BY v.created_at, v.title`
+  );
+  const total = (await pool.query("SELECT coalesce(sum(size_bytes), 0)::bigint AS t FROM videos WHERE data IS NOT NULL")).rows[0].t;
+  res.json({ videos: rows, totalBytes: Number(total), limitBytes: MAX_TOTAL });
+}));
+
+adminRouter.post("/videos/upload", express.raw({ type: () => true, limit: MAX_VIDEO }), wrap(async (req, res) => {
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || buf.length < 16 || buf.subarray(4, 8).toString("latin1") !== "ftyp") throw new HttpError(400, "Fichier MP4 invalide");
+  const title = z.string().trim().min(1).max(80).catch("Nouvelle vidéo").parse(req.query.title);
+  const id = await tx(async (c) => {
+    const total = Number((await c.query("SELECT coalesce(sum(size_bytes), 0)::bigint AS t FROM videos WHERE data IS NOT NULL")).rows[0].t);
+    if (total + buf.length > MAX_TOTAL) throw new HttpError(409, "Espace de stockage plein : supprime des vidéos inutilisées");
+    const r = await c.query("INSERT INTO videos (title, storage_key, data, size_bytes) VALUES ($1, $2, $3, $4) RETURNING id", [title, `db-${randomUUID()}.mp4`, buf, buf.length]);
+    await audit(c, req.user!.id, null, "video_upload", null, { id: r.rows[0].id, title, size: buf.length }, null);
+    return r.rows[0].id as string;
+  });
+  res.status(201).json({ id });
+}));
+
+adminRouter.delete("/videos/:id", wrap(async (req, res) => {
+  const id = uid(req.params.id);
+  await tx(async (c) => {
+    const v = (await c.query("SELECT id, title, (data IS NOT NULL) AS uploaded FROM videos WHERE id = $1 FOR UPDATE", [id])).rows[0];
+    if (!v) throw new HttpError(404, "Vidéo introuvable");
+    if (!v.uploaded) throw new HttpError(409, "Cette vidéo vient du dépôt : désactive-la plutôt");
+    const used = (await c.query("SELECT count(*)::int AS n FROM draw_spins WHERE video_id = $1", [id])).rows[0].n as number;
+    if (used > 0) throw new HttpError(409, "Cette vidéo est utilisée dans des tirages : désactive-la plutôt");
+    await c.query("DELETE FROM videos WHERE id = $1", [id]);
+    await audit(c, req.user!.id, null, "video_delete", { id, title: v.title }, null, null);
+  });
+  res.json({ ok: true });
 }));
 
 adminRouter.patch("/videos/:id", wrap(async (req, res) => {

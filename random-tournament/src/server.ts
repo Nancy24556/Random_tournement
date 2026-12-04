@@ -44,11 +44,45 @@ app.use("/api/invitations", invitationsRouter);
 app.use("/api/tournaments", tournamentsRouter);
 app.use("/api/admin", adminRouter);
 
+const CHUNK = 8 * 1024 * 1024;
+
 app.get("/media/:id", wrap(async (req, res) => {
-  const { rows } = await pool.query("SELECT storage_key FROM videos WHERE id = $1", [uid(req.params.id)]);
-  const file = rows[0] && listMedia().get(rows[0].storage_key);
-  if (!file) throw new HttpError(404, "Vidéo introuvable");
-  res.sendFile(file, { acceptRanges: true, maxAge: "1d" });
+  const id = uid(req.params.id);
+  const meta = (
+    await pool.query("SELECT storage_key, mime_type, (data IS NOT NULL) AS in_db, CASE WHEN data IS NULL THEN 0 ELSE octet_length(data) END AS db_size FROM videos WHERE id = $1", [id])
+  ).rows[0];
+  if (!meta) throw new HttpError(404, "Vidéo introuvable");
+  if (!meta.in_db) {
+    const file = listMedia().get(meta.storage_key);
+    if (!file) throw new HttpError(404, "Vidéo introuvable");
+    return void res.sendFile(file, { acceptRanges: true, maxAge: "1d" });
+  }
+  const size = Number(meta.db_size);
+  let start = 0;
+  let end = size - 1;
+  let status = 200;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+  if (m && (m[1] || m[2])) {
+    if (m[1] === "") start = Math.max(0, size - Number(m[2]));
+    else {
+      start = Number(m[1]);
+      end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+    }
+    if (start > end || start >= size) return void res.status(416).set("Content-Range", `bytes */${size}`).end();
+    end = Math.min(end, start + CHUNK - 1);
+    status = 206;
+  }
+  const chunk = (
+    await pool.query("SELECT substring(data FROM $2::int FOR $3::int) AS chunk FROM videos WHERE id = $1", [id, start + 1, end - start + 1])
+  ).rows[0].chunk as Buffer;
+  res.status(status).set({
+    "Content-Type": meta.mime_type,
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(chunk.length),
+    "Cache-Control": "public, max-age=86400, immutable",
+    ...(status === 206 ? { "Content-Range": `bytes ${start}-${end}/${size}` } : {}),
+  });
+  res.end(chunk);
 }));
 
 app.use(express.static(join(root, "public"), { maxAge: "5m" }));

@@ -8,8 +8,14 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header id="top"></header>
-<main id="app"></main>
+<div class="shell noside">
+  <aside id="side"></aside>
+  <div class="content">
+    <header id="top"></header>
+    <main id="app"></main>
+  </div>
+</div>
+<canvas id="confetti"></canvas>
 <div id="overlay" hidden></div>
 <script type="module" src="/app.js"></script>
 </body>

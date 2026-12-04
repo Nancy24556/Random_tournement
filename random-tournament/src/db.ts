@@ -1,6 +1,6 @@
 import pg from "pg";
 import type { PoolClient } from "pg";
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 
@@ -46,11 +46,18 @@ export async function tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
 export async function migrate() {
   const { rows } = await pool.query("SELECT to_regclass('public.users') AS t");
   if (!rows[0].t) await pool.query(readFileSync(join(root, "db/schema.sql"), "utf8"));
+  await pool.query("ALTER TABLE videos ADD COLUMN IF NOT EXISTS data BYTEA");
+  await pool.query("ALTER TABLE videos ADD COLUMN IF NOT EXISTS size_bytes BIGINT");
+  await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS draw_spins_unique_video ON draw_spins (tournament_id, video_id) WHERE video_id IS NOT NULL").catch((e) => console.warn("Index d'unicité des vidéos non créé :", e.message));
   const known = new Set((await pool.query("SELECT storage_key FROM videos")).rows.map((r) => r.storage_key as string));
   let n = known.size;
   for (const name of [...listMedia().keys()].sort()) {
-    if (known.has(name)) continue;
+    const size = statSync(listMedia().get(name)!).size;
+    if (known.has(name)) {
+      await pool.query("UPDATE videos SET size_bytes = $2 WHERE storage_key = $1", [name, size]);
+      continue;
+    }
     n++;
-    await pool.query("INSERT INTO videos (title, storage_key) VALUES ($1, $2)", [`Vidéo ${n}`, name]);
+    await pool.query("INSERT INTO videos (title, storage_key, size_bytes) VALUES ($1, $2, $3)", [`Vidéo ${n}`, name, size]);
   }
 }

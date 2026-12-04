@@ -7,7 +7,7 @@ import { HttpError, uid, wrap } from "../http";
 import { newToken, requireAuth, sha, type AuthUser } from "../auth";
 import { canView, isOrganizer, roleLabel } from "../permissions";
 import { drawNext, planDraw, type DrawStep } from "../domain/draw";
-import { assignVideos } from "../domain/videos";
+import { assignUniqueVideos } from "../domain/videos";
 import { buildBracket, champion, reportWinner, type Bracket } from "../domain/bracket";
 import { getAccess, loadState, toBracket } from "../state";
 import { notify } from "../ws";
@@ -109,7 +109,7 @@ tournamentsRouter.post("/:id/draw/start", wrap(async (req, res) => {
     const n = (await c.query("SELECT count(*)::int AS n FROM participants WHERE tournament_id = $1", [id])).rows[0].n as number;
     if (n < 2) throw new HttpError(400, "Il faut au moins 2 participants");
     const videos = (await c.query("SELECT count(*)::int AS n FROM videos WHERE active")).rows[0].n as number;
-    if (videos === 0) throw new HttpError(409, "Aucune vidéo active : contacte le Super Admin");
+    if (videos < n) throw new HttpError(409, `Il faut au moins ${n} vidéos actives pour ${n} joueurs (${videos} disponible${videos > 1 ? "s" : ""}) : demande au Super Admin d'en ajouter`);
     await c.query("UPDATE tournaments SET status = 'drawing' WHERE id = $1", [id]);
   });
   notify(id);
@@ -132,9 +132,10 @@ tournamentsRouter.post("/:id/draw/next", wrap(async (req, res) => {
     await c.query("INSERT INTO draw_steps (tournament_id, step_no, kind, participant_a, participant_b) VALUES ($1, $2, $3, $4, $5)", [
       id, steps.length + 1, r.step.kind, picked[0], picked[1] ?? null,
     ]);
-    const active = (await c.query("SELECT id FROM videos WHERE active")).rows.map((v) => v.id as string);
+    const active = (await c.query("SELECT id FROM videos WHERE active AND id NOT IN (SELECT video_id FROM draw_spins WHERE tournament_id = $1 AND video_id IS NOT NULL)", [id])).rows.map((v) => v.id as string);
     const spinBase = (await c.query("SELECT count(*)::int AS n FROM draw_spins WHERE tournament_id = $1", [id])).rows[0].n as number;
-    const spins = assignVideos(picked, active);
+    if (active.length < picked.length) throw new HttpError(409, "Plus assez de vidéos disponibles pour continuer le tirage");
+    const spins = assignUniqueVideos(picked, active);
     for (const [i, s] of spins.entries()) {
       await c.query("INSERT INTO draw_spins (tournament_id, participant_id, spin_no, video_id) VALUES ($1, $2, $3, $4)", [id, s.participant, spinBase + i + 1, s.videoId]);
     }

@@ -34,11 +34,12 @@ export function toBracket(rows: MatchRow[]): Bracket {
 export async function loadState(tid: string) {
   const t = (await pool.query("SELECT id, name, status, champion_id FROM tournaments WHERE id = $1", [tid])).rows[0];
   if (!t) return null;
-  const [parts, steps, spins, matches] = await Promise.all([
+  const [parts, steps, spins, matches, vids] = await Promise.all([
     pool.query("SELECT id, name FROM participants WHERE tournament_id = $1 ORDER BY position", [tid]),
     pool.query("SELECT step_no, kind, participant_a, participant_b, source FROM draw_steps WHERE tournament_id = $1 ORDER BY step_no", [tid]),
     pool.query("SELECT participant_id, spin_no, video_id FROM draw_spins WHERE tournament_id = $1 ORDER BY spin_no", [tid]),
     pool.query("SELECT round, idx, participant_a, participant_b, is_bye, winner_id FROM matches WHERE tournament_id = $1 ORDER BY round, idx", [tid]),
+    pool.query("SELECT count(*)::int AS n FROM videos WHERE active"),
   ]);
   const spinList = spins.rows.map((s) => ({ participant: s.participant_id as string, videoId: s.video_id as string }));
   let championVideoId: string | null = null;
@@ -53,6 +54,7 @@ export async function loadState(tid: string) {
     status: t.status as string,
     championId: (t.champion_id as string | null) ?? null,
     championVideoId,
+    videosActive: vids.rows[0].n as number,
     participants: parts.rows as { id: string; name: string }[],
     steps: steps.rows.map((s) => ({ no: s.step_no as number, kind: s.kind as string, a: s.participant_a as string, b: (s.participant_b as string | null) ?? null, source: s.source as string })),
     spins: spinList.map((s) => ({ participantId: s.participant, videoId: s.videoId })),
